@@ -37,6 +37,19 @@ Screenshot capture visits eligible public pages and needs network access. It att
 
 In My AI Vocabulary, click **Record**, then **Pause & download** to finish the take. Chrome produces silent H.264 MP4 at **1080 × 1350**. Browsers without MP4 recording support can save WebM.
 
+## Local context layer
+
+On your own computer, the plugin can build a password-protected context layer from Claude Code, Desktop Code and Cowork sessions, with no export needed. Desktop Chat history can be added from an export.
+
+```sh
+python3 skills/context-gallery/scripts/context.py init       # prints your access key once
+python3 skills/context-gallery/scripts/context.py backfill --dry-run
+python3 skills/context-gallery/scripts/context.py backfill
+python3 skills/context-gallery/scripts/context.py open
+```
+
+Once initialised, the plugin's hooks capture new sessions in the background. `context.py aws deploy --profile NAME --yes` puts the same stack in your own AWS account (IAM-authenticated MCP endpoints, a password-protected CloudFront gallery), and `context.py aws push` keeps it up to date. The same key unlocks a read-only MCP endpoint for your agents. See [the context layer](docs/context-layer.md).
+
 ## Claude Code and local use
 
 Install from the same repository in Claude Code.

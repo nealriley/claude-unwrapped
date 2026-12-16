@@ -1,0 +1,11 @@
+{
+  "description": "Claude Context rolling capture. Does nothing until `context.py init` has created a workspace.",
+  "hooks": {
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/context-gallery/scripts/context.py\" hook", "timeout": 10}]}
+    ],
+    "SessionEnd": [
+      {"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/context-gallery/scripts/context.py\" hook --render", "timeout": 10}]}
+    ]
+  }
+}

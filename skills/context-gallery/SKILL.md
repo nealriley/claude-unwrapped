@@ -11,6 +11,25 @@ metadata:
 
 Node.js 20+ and Python 3 are required. Build My AI Vocabulary and Search Filmstrip from the user's Anthropic Claude export. In Claude Desktop/Cowork, produce a downloadable gallery the user can open in Chrome.
 
+## Local context layer (Claude Code and Desktop Code on this computer)
+
+Prefer this route when the session runs on the user's own computer. It reads Claude Code, Desktop Code and Cowork sessions directly, keeps them in a local SQLite store, and serves the gallery and a read-only MCP endpoint on 127.0.0.1 behind one password.
+
+```sh
+python3 "${CLAUDE_SKILL_DIR}/scripts/context.py" status
+```
+
+- If there is no stack yet, explain that setup reads the user's local Claude transcripts into ~/claude-context-art and creates an access key, then ask before running `context.py init`. It stores the key in the macOS Keychain by default; `--backend aws --aws-profile NAME` uses AWS Secrets Manager instead (ask before creating that secret, which is billable). Tell the user to save the key printed by init; never repeat it later in the conversation.
+- Run `context.py backfill --dry-run` and report the transcript counts and sizes, then `context.py backfill` once the user agrees.
+- `context.py open` catches up, renders the gallery and opens it in the browser. The user signs in with the key.
+- To add Desktop Chat history, run `context.py import-export --export <zip-or-folder>` with an official export (see below for getting one).
+- `context.py connect` prints the command that registers the MCP endpoint with Claude Code. The key goes in the CLAUDE_CONTEXT_KEY environment variable, never in a prompt.
+- `context.py rebuild --new-password` rotates the key, ends every signed-in session and restarts the server. The store keeps everything it already captured.
+
+For a copy in the user's own AWS account, run `context.py aws doctor --profile NAME` and fix what it reports. Explain that `aws deploy --yes` creates billable resources and ask before running it. Afterwards, `aws push` uploads new sessions and `aws connect` prints the gallery URL and MCP commands to give the user. Credentials always come from the AWS CLI profile; if an SSO session has expired, ask the user to run `aws sso login --profile NAME`.
+
+With the plugin installed, its Stop and SessionEnd hooks capture each session in the background once a stack exists. Without a stack they do nothing.
+
 ## Claude Code running locally
 
 Run this workflow in a local Claude Code session, including a local session in the Claude Desktop Code tab. Use the user's selected workspace or an existing claude-context-art folder. If neither is known, use claude-context-art in their home directory so future sessions can find the import.
