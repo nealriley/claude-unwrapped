@@ -7,8 +7,9 @@
     "capture": "node capture-search.mjs",
     "start": "node scripts/prepare.mjs --open",
     "package:skill": "python3 scripts/package.py",
-    "test": "node --test tests/*.test.mjs",
-    "test:browser": "node tests/browser.mjs",
+    "test": "node --test tests/*.test.mjs && npm run test:context",
+    "test:context": "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p '*_test.py'",
+    "test:browser": "node tests/browser.mjs && node tests/browser-login.mjs",
     "check:assets": "npm run build && git diff --exit-code -- skills/context-gallery/assets"
   },
   "devDependencies": {

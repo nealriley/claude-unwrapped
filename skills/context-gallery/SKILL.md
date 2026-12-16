@@ -11,6 +11,32 @@ metadata:
 
 Node.js 20+ and Python 3 are required. Build My AI Vocabulary and Search Filmstrip from the user's Anthropic Claude export. In Claude Desktop/Cowork, produce a downloadable gallery the user can open in Chrome.
 
+## Local context layer (Claude Code and Desktop Code on this computer)
+
+Prefer this route when the session runs on the user's own computer. It reads Claude Code, Desktop Code and Cowork sessions directly, keeps them in a local SQLite store, and serves the gallery and a read-only MCP endpoint on 127.0.0.1. Nobody types a password: sign-in uses single-use links.
+
+```sh
+python3 "${CLAUDE_SKILL_DIR}/scripts/context.py" setup
+```
+
+`setup` reports each first-run step from the machine's real state and gives the command for the next one. Follow it:
+- **consent**: run `setup --survey`, report the transcript counts and sizes and what is and isn't stored, and ask. Only after the user agrees, run `setup --consent`.
+- **local**: `setup --local` creates the workspace (~/claude-context-art), keeps its access key in the macOS Keychain, backfills, renders and opens the gallery through a single-use sign-in link. Later, `context.py open` does the same.
+- **capture**: the plugin's hooks capture new sessions; suggest installing the plugin if it isn't.
+- **connect**: ask, then run `context.py connect --apply`. It registers the MCP endpoint with Claude Code; the key is read from the Keychain each time and never written to a config file or shown.
+- **desktop-chat** (optional): `context.py import-export --export <zip-or-folder>` with an official export (see below).
+- Never print the key or a sign-in link into the conversation. `--print-link` exists for terminals the user reads themselves.
+
+For a copy in the user's own AWS account, run `context.py aws doctor --profile NAME` and fix what it reports. Explain that `aws deploy --yes` creates billable resources and ask before running it. Afterwards:
+- `aws open` signs the user in to the AWS gallery with their AWS profile (`--qr` for a phone). There is no gallery password unless they deployed with `--password-fallback on`.
+- `aws push` uploads new sessions; `aws auto-push on` makes the hooks do it. `aws connect` prints the MCP commands.
+- `aws revoke-sessions --yes` signs every browser out. `aws destroy --yes` removes the stacks and keeps the data bucket unless `--delete-data` is added; confirm either with the user first.
+- Credentials always come from the AWS CLI profile; if an SSO session has expired, ask the user to run `aws sso login --profile NAME`.
+
+To show something publicly, the public site must exist (`aws deploy --public on --yes`; `--public-mcp on` adds a no-auth MCP with a WAF rate limit, about $6 a month). Then `context.py publish vocabulary` builds a preview on this computer and reports what it keeps and drops. Show the user the report and the preview URL, and run `publish vocabulary --yes` only once they have looked and agreed. Words can be withheld by adding them to `publish_deny_words` in context.json. `unpublish NAME --yes` takes it down.
+
+With the plugin installed, its Stop and SessionEnd hooks capture each session in the background once a stack exists. Without a stack they do nothing.
+
 ## Claude Code running locally
 
 Run this workflow in a local Claude Code session, including a local session in the Claude Desktop Code tab. Use the user's selected workspace or an existing claude-context-art folder. If neither is known, use claude-context-art in their home directory so future sessions can find the import.

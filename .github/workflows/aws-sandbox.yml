@@ -1,0 +1,74 @@
+name: AWS sandbox deploy
+# Nightly: deploy a throwaway stack to a sandbox account, push fixture sessions, query them over the IAM MCP, sign in
+# to the gallery with a single-use link, then destroy everything. Half of the proof of concept's bugs only appeared
+# against a real AWS account. Runs only when the repository variable AWS_SANDBOX_ROLE_ARN names an OIDC role in a
+# CDK-bootstrapped sandbox account.
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: aws-sandbox
+  cancel-in-progress: false
+jobs:
+  deploy-and-teardown:
+    if: vars.AWS_SANDBOX_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      AWS_REGION: ${{ vars.AWS_SANDBOX_REGION || 'us-east-1' }}
+      STACK: cc-ci-${{ github.run_id }}
+      CLAUDE_CONTEXT_SECRET_BACKEND: file
+      CLAUDE_CONTEXT_WORKSPACE: ${{ github.workspace }}/.ci-workspace
+      HOME_FIXTURE: ${{ github.workspace }}/.ci-home
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_SANDBOX_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: npm ci && npm ci --prefix infra
+      - name: Fixture sessions and a local stack
+        run: |
+          python3 -c "import sys; sys.path.insert(0,'tests'); from context_test import code_transcript; from pathlib import Path; code_transcript(Path(sys.argv[1]))" "$HOME/.claude/projects/-work-alpha"
+          python3 skills/context-gallery/scripts/context.py setup --consent
+          python3 skills/context-gallery/scripts/context.py init --backend file --port 0 --force
+          python3 skills/context-gallery/scripts/context.py backfill
+      - name: Deploy
+        run: python3 skills/context-gallery/scripts/context.py aws deploy --region "$AWS_REGION" --stack-name "$STACK" --yes
+      - name: Push, query and sign in
+        run: |
+          python3 skills/context-gallery/scripts/context.py aws push
+          python3 - <<'PY'
+          import json, sys, urllib.request
+          from pathlib import Path
+          sys.path.insert(0, 'skills/context-gallery/scripts')
+          import context_aws as c
+          ws = Path(__import__('os').environ['CLAUDE_CONTEXT_WORKSPACE'])
+          state = c.load_state(ws)
+          result = c.Mcp(state['query_mcp_url'], state['region'], None).tool('context___list_projects', {})
+          assert 'alpha' in json.dumps(result), result
+          class Stay(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **k): return None
+          opener = urllib.request.build_opener(Stay)
+          try:
+              opener.open(c.sign_in_link(ws), timeout=30)
+          except urllib.error.HTTPError as error:
+              assert error.code == 303, error.code
+          else:
+              raise AssertionError('the sign-in link did not redirect')
+          print('query MCP and single-use sign-in verified')
+          PY
+      - name: Destroy
+        if: always()
+        run: python3 skills/context-gallery/scripts/context.py aws destroy --yes --delete-data
