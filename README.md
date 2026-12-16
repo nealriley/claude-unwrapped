@@ -39,16 +39,16 @@ In My AI Vocabulary, click **Record**, then **Pause & download** to finish the t
 
 ## Local context layer
 
-On your own computer, the plugin can build a password-protected context layer from Claude Code, Desktop Code and Cowork sessions, with no export needed. Desktop Chat history can be added from an export.
+On your own computer, the plugin can build a private context layer from Claude Code, Desktop Code and Cowork sessions, with no export and no password to remember. Desktop Chat history can be added from an export.
 
 ```sh
-python3 skills/context-gallery/scripts/context.py init       # prints your access key once
-python3 skills/context-gallery/scripts/context.py backfill --dry-run
-python3 skills/context-gallery/scripts/context.py backfill
-python3 skills/context-gallery/scripts/context.py open
+python3 skills/context-gallery/scripts/context.py setup --survey    # what would be read; reads nothing
+python3 skills/context-gallery/scripts/context.py setup --consent
+python3 skills/context-gallery/scripts/context.py setup --local     # build it and sign in with a single-use link
+python3 skills/context-gallery/scripts/context.py setup             # where things stand, and the next step
 ```
 
-Once initialised, the plugin's hooks capture new sessions in the background. `context.py aws deploy --profile NAME --yes` puts the same stack in your own AWS account (IAM-authenticated MCP endpoints, a password-protected CloudFront gallery), and `context.py aws push` keeps it up to date. The same key unlocks a read-only MCP endpoint for your agents. See [the context layer](docs/context-layer.md).
+Once set up, the plugin's hooks capture new sessions in the background, and `context.py connect --apply` gives Claude Code a read-only MCP endpoint over them. `context.py aws deploy --profile NAME --yes` puts the same stack in your own AWS account, where your AWS profile is the login for the gallery and the MCP endpoints. You can also publish chosen experiences to a separate public site. See [the context layer](docs/context-layer.md) and [the architecture](docs/architecture.md).
 
 ## Claude Code and local use
 
