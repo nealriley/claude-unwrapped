@@ -200,13 +200,18 @@ def new_signing_key(workspace, state, prefix, profile, region):
     save_state(workspace, state)  # a failed deploy must not mint a new key pair on retry
 
 
-def deploy(workspace, config, profile, region, prefix, with_gallery=True, budget=None, password_fallback=None):
+def deploy(workspace, config, profile, region, prefix, with_gallery=True, budget=None, password_fallback=None,
+           public=None, public_mcp=None):
     state = load_state(workspace)
     fallback = state.get('password_fallback', False) if password_fallback is None else password_fallback
+    public = state.get('public', False) if public is None else public
+    public_mcp = public and (state.get('public_mcp', False) if public_mcp is None else public_mcp)
     if fallback:
         put_secret(f'{prefix}/access-key', context_secret.load(config, workspace), profile, region, workspace,
                    'Claude Context gallery password (fallback sign-in)')
-    context = ['-c', f'stackName={prefix}', '-c', f'region={region}', '-c', f"passwordFallback={'on' if fallback else 'off'}"]
+    on = lambda flag: 'on' if flag else 'off'
+    context = ['-c', f'stackName={prefix}', '-c', f'region={region}', '-c', f'passwordFallback={on(fallback)}',
+               '-c', f'public={on(public)}', '-c', f'publicMcp={on(public_mcp)}']
     if with_gallery:
         if not state.get('signing_public_key'):
             new_signing_key(workspace, state, prefix, profile, region)
@@ -227,7 +232,9 @@ def deploy(workspace, config, profile, region, prefix, with_gallery=True, budget
     for stack_outputs in json.loads(outputs.read_text()).values():
         values.update(stack_outputs)
     state.update({'profile': profile, 'region': region, 'prefix': prefix, 'deployed_at': store.now(),
-                  'password_fallback': fallback,
+                  'password_fallback': fallback, 'public': public, 'public_mcp': public_mcp,
+                  'public_url': values.get('PublicUrl'), 'public_bucket': values.get('PublicBucket'),
+                  'public_distribution': values.get('PublicDistribution'), 'public_mcp_url': values.get('PublicMcpUrl'),
                   'ingest_mcp_url': values.get('IngestMcpUrl'), 'query_mcp_url': values.get('QueryMcpUrl'),
                   'gallery_url': values.get('GalleryUrl'), 'render_function': values.get('RenderFunction'),
                   'handoff_table': values.get('HandoffTable')})

@@ -10,6 +10,8 @@
   context.py aws doctor | deploy --yes | push | connect | auto-push on   The same stack in your own AWS account
   context.py aws open    Sign in to the AWS gallery with your AWS credentials (no password)
   context.py connect --apply   Register the local MCP with Claude Code; the key is read from the store each time
+  context.py publish NAME [--yes]   Preview, then publish, a public snapshot of an experience (vocabulary, filmstrip)
+  context.py unpublish NAME --yes   Take it down from the public site
   context.py status | key | start | stop | serve
 """
 import argparse
@@ -309,6 +311,31 @@ def cmd_connect(args):
                   'The server must be running (context.py start).' + ('' if args.apply else ' Run with --apply to register it.')})
 
 
+def cmd_publish(args):
+    import context_publish as publishing
+    workspace = workspace_path(args)
+    config = require_init(workspace)
+    if args.yes:
+        return emit(publishing.publish(workspace, args.experience))
+    db = open_db(workspace)
+    store.backfill(db, config)
+    render(workspace, db)
+    report = publishing.preview(workspace, db, config, args.experience, args.min_sessions)
+    url = cmd_start(args, quiet=True)
+    emit({'status': 'preview', 'preview_url': f'{url}public/{args.experience}/index.html', **report,
+          'next': f'Check the preview, then publish it: context.py publish {args.experience} --yes. '
+                  'Add words to publish_deny_words in context.json to remove them.'})
+
+
+def cmd_unpublish(args):
+    import context_publish as publishing
+    workspace = workspace_path(args)
+    require_init(workspace)
+    if not args.yes:
+        raise SystemExit(f'Re-run with --yes to take {args.experience} down from the public site.')
+    emit(publishing.unpublish(workspace, args.experience))
+
+
 def cmd_aws(args):
     import context_aws as cloud
     workspace = workspace_path(args)
@@ -327,9 +354,10 @@ def cmd_aws(args):
             raise SystemExit('Deploying creates billable AWS resources (S3, Lambda, AgentCore Gateway, Athena, CloudFront, '
                              'Secrets Manager). Re-run with --yes to confirm.')
         budget = {'email': args.budget_email, 'usd': args.budget_usd} if args.budget_email and args.budget_usd else None
-        fallback = {'on': True, 'off': False}.get(args.password_fallback)
+        flag = lambda value: {'on': True, 'off': False}.get(value)
         state = cloud.deploy(workspace, config, profile, region, args.stack_name or state.get('prefix') or 'claude-context',
-                             with_gallery=not args.no_gallery, budget=budget, password_fallback=fallback)
+                             with_gallery=not args.no_gallery, budget=budget, password_fallback=flag(args.password_fallback),
+                             public=flag(args.public), public_mcp=flag(args.public_mcp))
         emit({'status': 'deployed', **cloud.connect_instructions(state)})
     elif args.action == 'push':
         db = open_db(workspace)
@@ -417,6 +445,13 @@ def main():
     connect.add_argument('--apply', action='store_true')
     connect.add_argument('--name', default='claude-context')
     add('mcp-headers', cmd_mcp_headers)
+    publisher = add('publish', cmd_publish)
+    publisher.add_argument('experience', choices=['vocabulary', 'filmstrip'])
+    publisher.add_argument('--yes', action='store_true', help='Upload the preview you already built')
+    publisher.add_argument('--min-sessions', type=int, default=3, help='Publish only words used in at least this many sessions')
+    unpublisher = add('unpublish', cmd_unpublish)
+    unpublisher.add_argument('experience', choices=['vocabulary', 'filmstrip'])
+    unpublisher.add_argument('--yes', action='store_true')
     cloud = add('aws', cmd_aws)
     cloud.add_argument('action', choices=['doctor', 'deploy', 'push', 'render', 'connect', 'open', 'revoke-sessions', 'auto-push'])
     cloud.add_argument('value', nargs='?', choices=['on', 'off'])
@@ -429,6 +464,8 @@ def main():
     cloud.add_argument('--budget-email')
     cloud.add_argument('--budget-usd', type=float)
     cloud.add_argument('--password-fallback', choices=['on', 'off'], help='Also allow the local key as a gallery password')
+    cloud.add_argument('--public', choices=['on', 'off'], help='A separate public site for experiences you publish')
+    cloud.add_argument('--public-mcp', choices=['on', 'off'], help='A read-only, no-auth MCP over published snapshots (adds WAF)')
     cloud.add_argument('--qr', action='store_true')
     cloud.add_argument('--print-link', action='store_true', help='Print the single-use sign-in link (a credential for 60 s)')
     args = parser.parse_args()

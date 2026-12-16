@@ -38,3 +38,26 @@ test('sign-in page points at aws open and shows a password form only when the st
   assert.ok(loginPage({password:true}).includes('type="password"'))
   assert.match(loginPage({expired:true}),/expired or was already used/)
 })
+
+test('public vocabulary keeps only shared, non-identifying words, as bags of words on the hour',async ()=>{
+  const {publicVocabulary,vocabularySnapshot,publicFilmstrip} = await import('../skills/context-gallery/scripts/publish.mjs')
+  const vocabulary = ['the','secret','plan','alpha-project','deadbeefcafe','neal']
+  const message = (ts,assistant,ids)=>[ts,assistant,ids]
+  const sessions = [0,1,2].map(n=>({title:'Private title '+n,kind:'Claude Code',count:0,
+    messages:[message(Date.UTC(2026,0,1,10,n*7,13),0,[2,0,1,3,4,5]),message(Date.UTC(2026,0,1,11),1,n===0?[1]:[0])]}))
+  sessions[2].messages[0][2] = [2,0,3,4,5]  // "secret" appears in only two sessions
+  const {data,report} = publicVocabulary({vocabulary,sessions,tokens:0},{minSessions:3,deny:['Alpha-Project','neal']})
+  assert.deepEqual(data.vocabulary,['the','plan'])
+  assert.deepEqual(report.words_dropped,{rare:1,pattern:1,denied:2})
+  assert.deepEqual(data.sessions[0].messages[0],[Date.UTC(2026,0,1,10),0,[0,1]])  // sorted ids, hour stamp
+  assert.ok(data.sessions.every(session=>session.title==='Claude Code session'))
+  const snapshot = vocabularySnapshot(data)
+  assert.deepEqual(snapshot.words[0],['the',5,3])
+  assert.equal(snapshot.totals.distinct_words,2)
+  const film = publicFilmstrip({images:[
+    {url:'https://example.com/a/b?q=private#x',title:'A',observed:'2026-01-02T03:04:05Z',src:'data:image/jpeg;base64,AA'},
+    {url:'http://plain.example/',title:'B',observed:'2026-01-02',src:'data:image/jpeg;base64,AA'},
+    {url:'https://example.com/c',title:'C',observed:'2026-01-02',src:'../captures/x.jpg'}]})
+  assert.deepEqual(film.data.images.map(image=>[image.url,image.observed]),[['https://example.com/a/b','2026-01-02T00:00:00Z']])
+  assert.equal(film.report.dropped,2)
+})

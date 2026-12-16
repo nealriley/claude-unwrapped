@@ -22,7 +22,7 @@ import context_queries as queries
 
 SESSION_HOURS = 12
 HANDOFF_SECONDS = 60
-STATIC = ('experiences', 'data', 'captures')
+STATIC = ('experiences', 'data', 'captures', 'public')  # public/ holds publish previews
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26']
 COOKIE = 'claude_context'
 

@@ -17,11 +17,15 @@ from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_secretsmanager as secretsmanager
+from aws_cdk import aws_wafv2 as waf
 from constructs import Construct
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'skills/context-gallery/scripts'))
 import context_queries  # noqa: E402
+
+sys.path.insert(0, str(ROOT / 'cloud/public'))
+import handler as public_tools  # noqa: E402
 
 COLUMNS = {
     'sessions': ['id', 'source', 'kind', 'title', 'project', 'started_at', 'ended_at', 'model', 'pushed_at'],
@@ -201,3 +205,52 @@ class GalleryStack(Stack):
         CfnOutput(self, 'RenderFunction', value=render.function_name)
         CfnOutput(self, 'HandoffTable', value=handoffs.table_name)
         CfnOutput(self, 'PasswordFallback', value='on' if access_key_secret else 'off')
+
+
+class PublicStack(Stack):
+    """The public plane: experiences the owner chose to publish, as allowlisted snapshots built on their machine.
+
+    It has its own bucket and distribution, and nothing here can read the private data bucket, so no misconfiguration
+    of the private gallery can expose this, nor the reverse. The optional public MCP answers only from the same
+    snapshots, behind a Gateway with no inbound auth, a per-IP WAF rate limit and capped Lambda concurrency.
+    """
+
+    def __init__(self, scope: Construct, construct_id: str, *, prefix: str, with_mcp: bool, **kwargs):
+        super().__init__(scope, construct_id, **kwargs)
+        site = private_bucket(self, 'PublicSite', removal_policy=RemovalPolicy.DESTROY, auto_delete_objects=True)
+        distribution = cloudfront.Distribution(
+            self, 'PublicWebsite', default_root_object='index.html', comment=f'{prefix} public experiences',
+            default_behavior=cloudfront.BehaviorOptions(
+                origin=origins.S3BucketOrigin.with_origin_access_control(site),
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                response_headers_policy=cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
+                cache_policy=cloudfront.CachePolicy.CACHING_OPTIMIZED))
+        CfnOutput(self, 'PublicUrl', value=f'https://{distribution.distribution_domain_name}/')
+        CfnOutput(self, 'PublicBucket', value=site.bucket_name)
+        CfnOutput(self, 'PublicDistribution', value=distribution.distribution_id)
+        if not with_mcp:
+            return
+        tools = lambda_.Function(self, 'PublicTools', runtime=lambda_.Runtime.PYTHON_3_13, handler='handler.handler',
+                                 code=lambda_.Code.from_asset(str(ROOT / 'cloud/public')), timeout=Duration.seconds(5),
+                                 memory_size=128, reserved_concurrent_executions=3, log_group=logged(self, 'PublicTools'),
+                                 environment={'SITE_BUCKET': site.bucket_name})
+        site.grant_read(tools)
+        role = iam.Role(self, 'PublicGatewayRole', assumed_by=iam.ServicePrincipal('bedrock-agentcore.amazonaws.com').with_conditions(
+            {'StringEquals': {'aws:SourceAccount': self.account}}))
+        grant = tools.grant_invoke(role)
+        gw = agentcore.CfnGateway(self, 'PublicGateway', name=f'{prefix}-public', protocol_type='MCP', authorizer_type='NONE',
+                                  role_arn=role.role_arn)
+        target = agentcore.CfnGatewayTarget(self, 'PublicGatewayTarget', name='public', gateway_identifier=gw.attr_gateway_identifier,
+                                            credential_provider_configurations=[{'credentialProviderType': 'GATEWAY_IAM_ROLE'}],
+                                            target_configuration={'mcp': {'lambda': {'lambdaArn': tools.function_arn,
+                                                                                     'toolSchema': {'inlinePayload': public_tools.gateway_tools()}}}})
+        grant.apply_before(target)
+        metric = lambda name: {'cloudWatchMetricsEnabled': True, 'metricName': name, 'sampledRequestsEnabled': False}
+        acl = waf.CfnWebACL(self, 'PublicGatewayAcl', scope='REGIONAL', default_action={'allow': {}},
+                            visibility_config=metric(f'{prefix}-public-gateway'), rules=[{
+                                'name': 'PerIpLimit', 'priority': 0, 'action': {'block': {}},
+                                'statement': {'rateBasedStatement': {'limit': 120, 'aggregateKeyType': 'IP', 'evaluationWindowSec': 60}},
+                                'visibilityConfig': metric(f'{prefix}-public-ip-limit')}])
+        association = waf.CfnWebACLAssociation(self, 'ProtectPublicGateway', resource_arn=gw.attr_gateway_arn, web_acl_arn=acl.attr_arn)
+        target.add_resource_dependency(association)
+        CfnOutput(self, 'PublicMcpUrl', value=gw.attr_gateway_url)

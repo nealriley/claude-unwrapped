@@ -5,7 +5,7 @@ from pathlib import Path
 
 from aws_cdk import App, Environment, Stack, Tags
 from aws_cdk import aws_budgets as budgets
-from stacks import ROOT, GalleryStack, ServiceStack, StorageStack
+from stacks import ROOT, GalleryStack, PublicStack, ServiceStack, StorageStack
 
 
 def stage_render(out):
@@ -39,6 +39,8 @@ def main():
                      access_key_secret=f'{prefix}/access-key' if app.node.try_get_context('passwordFallback') == 'on' else None,
                      signing_key_secret=f'{prefix}/cloudfront-signing-key',
                      signing_public_key=public_key)
+    if app.node.try_get_context('public') == 'on':
+        PublicStack(app, f'{name}Public', prefix=prefix, with_mcp=app.node.try_get_context('publicMcp') == 'on', env=env)
     email, amount = app.node.try_get_context('budgetEmail'), app.node.try_get_context('budgetUsd')
     if email and amount:
         guard = Stack(app, f'{name}Budget', env=env)
