@@ -1,4 +1,5 @@
 """Claude Context in AWS: Storage, Service (ingest and query MCP on AgentCore Gateway, IAM auth) and Gallery stacks."""
+import hashlib
 import sys
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from aws_cdk import aws_athena as athena
 from aws_cdk import aws_bedrockagentcore as agentcore
 from aws_cdk import aws_cloudfront as cloudfront
 from aws_cdk import aws_cloudfront_origins as origins
+from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as targets
 from aws_cdk import aws_glue as glue
@@ -136,10 +138,13 @@ class ServiceStack(Stack):
 
 
 class GalleryStack(Stack):
-    """CloudFront gallery behind signed cookies, issued by a login function that checks the stack key."""
+    """The private gallery: CloudFront behind signed cookies. The login function issues them in exchange for a
+    single-use handoff token that only someone with IAM access to the handoff table can create (`context.py aws open`),
+    or, when the stack was deployed with a password fallback, for that password."""
 
     def __init__(self, scope: Construct, construct_id: str, *, prefix: str, storage: StorageStack, service: ServiceStack,
-                 render_asset: str, access_key_secret: str, signing_key_secret: str, signing_public_key: str, **kwargs):
+                 render_asset: str, signing_key_secret: str, signing_public_key: str, access_key_secret: str | None = None,
+                 **kwargs):
         super().__init__(scope, construct_id, **kwargs)
         site = private_bucket(self, 'Site', removal_policy=RemovalPolicy.DESTROY, auto_delete_objects=True)
         render = lambda_.Function(self, 'Render', runtime=lambda_.Runtime.NODEJS_22_X, handler='index.handler',
@@ -154,16 +159,27 @@ class GalleryStack(Stack):
         events.Rule(self, 'RenderSchedule', schedule=events.Schedule.rate(Duration.minutes(15)),
                     targets=[targets.LambdaFunction(render)])
 
-        access = secretsmanager.Secret.from_secret_name_v2(self, 'AccessKey', access_key_secret)
         signing = secretsmanager.Secret.from_secret_name_v2(self, 'SigningKey', signing_key_secret)
-        public_key = cloudfront.PublicKey(self, 'SigningPublicKey', encoded_key=signing_public_key)
+        # CloudFront cannot change a public key in place, so each key is its own resource, named by its hash. Rotating
+        # the key (`aws revoke-sessions`) creates the new one, moves the key group to it, then deletes the old one.
+        fingerprint = hashlib.sha256(signing_public_key.encode()).hexdigest()[:10]
+        public_key = cloudfront.PublicKey(self, f'SigningKey{fingerprint}', encoded_key=signing_public_key,
+                                          public_key_name=f'{prefix}-signing-{fingerprint}')
+        handoffs = dynamodb.Table(self, 'Handoffs', partition_key=dynamodb.Attribute(name='id', type=dynamodb.AttributeType.STRING),
+                                  billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST, time_to_live_attribute='expires',
+                                  encryption=dynamodb.TableEncryption.AWS_MANAGED, removal_policy=RemovalPolicy.DESTROY)
+        environment = {'SIGNING_KEY_SECRET': signing_key_secret, 'KEY_PAIR_ID': public_key.public_key_id,
+                       'HANDOFF_TABLE': handoffs.table_name}
+        if access_key_secret:
+            environment['ACCESS_KEY_SECRET'] = access_key_secret
         login = lambda_.Function(self, 'Login', runtime=lambda_.Runtime.NODEJS_22_X, handler='index.handler',
                                  code=lambda_.Code.from_asset(str(ROOT / 'cloud/login')), timeout=Duration.seconds(10),
-                                 memory_size=256, reserved_concurrent_executions=2, log_group=logged(self, 'Login'), environment={
-                                     'ACCESS_KEY_SECRET': access_key_secret, 'SIGNING_KEY_SECRET': signing_key_secret,
-                                     'KEY_PAIR_ID': public_key.public_key_id})
-        access.grant_read(login)
+                                 memory_size=256, reserved_concurrent_executions=2, log_group=logged(self, 'Login'),
+                                 environment=environment)
+        if access_key_secret:
+            secretsmanager.Secret.from_secret_name_v2(self, 'AccessKey', access_key_secret).grant_read(login)
         signing.grant_read(login)
+        login.add_to_role_policy(iam.PolicyStatement(actions=['dynamodb:DeleteItem'], resources=[handoffs.table_arn]))
         login_url = login.add_function_url(auth_type=lambda_.FunctionUrlAuthType.NONE)
         login_behavior = cloudfront.BehaviorOptions(
             origin=origins.FunctionUrlOrigin(login_url), allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
@@ -178,8 +194,10 @@ class GalleryStack(Stack):
                 response_headers_policy=cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
                 cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
                 trusted_key_groups=[cloudfront.KeyGroup(self, 'SigningKeys', items=[public_key])]),
-            additional_behaviors={'/login': login_behavior, '/logout': login_behavior},
+            additional_behaviors={'/login': login_behavior, '/login/*': login_behavior, '/logout': login_behavior},
             error_responses=[cloudfront.ErrorResponse(http_status=403, response_http_status=200, response_page_path='/login',
                                                       ttl=Duration.seconds(0))])
         CfnOutput(self, 'GalleryUrl', value=f'https://{distribution.distribution_domain_name}/')
         CfnOutput(self, 'RenderFunction', value=render.function_name)
+        CfnOutput(self, 'HandoffTable', value=handoffs.table_name)
+        CfnOutput(self, 'PasswordFallback', value='on' if access_key_secret else 'off')

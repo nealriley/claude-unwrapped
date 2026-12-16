@@ -1,7 +1,9 @@
 """Loopback server for the context layer: login, the gallery, a JSON API and a read-only MCP endpoint.
 
-One key unlocks everything. Browsers exchange it for an HttpOnly session cookie at /login; API and MCP clients send
-`Authorization: Bearer <key>`. Sessions live in memory, so restarting the server (as a key rotation does) ends them.
+One key unlocks everything, and people rarely type it. `context.py open` uses the key to ask this server for a
+single-use sign-in link (60 seconds), then opens it; the link becomes an HttpOnly session cookie. Typing the key at
+/login still works as a fallback. API and MCP clients send `Authorization: Bearer <key>`. Sessions and links live in
+memory, so restarting the server (as a key rotation does) ends them.
 """
 import contextlib
 import hashlib
@@ -19,6 +21,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import context_queries as queries
 
 SESSION_HOURS = 12
+HANDOFF_SECONDS = 60
 STATIC = ('experiences', 'data', 'captures')
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26']
 COOKIE = 'claude_context'
@@ -29,9 +32,16 @@ body{{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.5 sy
 form{{width:min(22rem,90vw);display:grid;gap:.75rem}}h1{{font-size:1.4rem;margin:0 0 .5rem}}
 input,button{{font:inherit;padding:.65rem .8rem;border-radius:.5rem;border:1px solid #4a4250;background:#221d28;color:inherit}}
 button{{background:#eeb85d;color:#16131a;border:0;font-weight:600;cursor:pointer}}p{{margin:0;color:#ff9a8a}}small{{color:#a59cae}}
+details{{color:#a59cae}}summary{{cursor:pointer}}code{{color:#eeb85d}}
 </style></head><body><form method="post" action="/login"><h1>Claude Context</h1>
-<label for="key">Password</label><input id="key" name="key" type="password" autocomplete="current-password" autofocus required>
-{error}<button type="submit">Open</button><small>Your sessions stay on this computer.</small></form></body></html>"""
+{notice}<p style="color:inherit">Open your gallery with <code>context.py open</code>. It signs you in without a password.</p>
+<details{expanded}><summary>Sign in with your key instead</summary><div style="display:grid;gap:.75rem;margin-top:.75rem">
+<label for="key">Key</label><input id="key" name="key" type="password" autocomplete="current-password" autofocus required>
+{error}<button type="submit">Open</button></div></details><small>Your sessions stay on this computer.</small></form></body></html>"""
+
+
+def login_page(error='', notice=''):
+    return LOGIN.format(error=error, notice=notice, expanded=' open' if error else '')
 
 
 class State:
@@ -41,6 +51,7 @@ class State:
         self.verifier = verifier
         self.port = port
         self.sessions = {}
+        self.handoffs = {}
         self.lock = threading.Lock()
         self.failures = 0
 
@@ -57,6 +68,20 @@ class State:
                 return True
             self.sessions.pop(token, None)
             return False
+
+    def new_handoff(self):
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            now = time.time()
+            self.handoffs = {k: v for k, v in self.handoffs.items() if v > now}
+            self.handoffs[hashlib.sha256(token.encode()).hexdigest()] = now + HANDOFF_SECONDS
+        return token
+
+    def use_handoff(self, token):
+        """Single use: the link is gone whether or not it was still valid."""
+        with self.lock:
+            expiry = self.handoffs.pop(hashlib.sha256(token.encode()).hexdigest(), 0)
+        return expiry > time.time()
 
     def end_session(self, token):
         with self.lock:
@@ -94,10 +119,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('X-Frame-Options', 'SAMEORIGIN')
-        self.send_header('Referrer-Policy', 'same-origin')  # no-referrer makes Chrome send Origin: null on form posts
-        for name, value in (headers or {}).items():
+        # same-origin by default: no-referrer makes Chrome send Origin: null on form posts. Sign-in links override it.
+        defaults = {'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'SAMEORIGIN', 'Referrer-Policy': 'same-origin'}
+        for name, value in {**defaults, **(headers or {})}.items():
             self.send_header(name, value)
         self.end_headers()
         if self.command != 'HEAD':
@@ -146,7 +170,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/__context_status':
             return self.send(200, {'service': 'claude-context', 'root': hashlib.sha256(str(self.state.workspace).encode()).hexdigest()})
         if path == '/login':
-            return self.send(200, LOGIN.format(error=''), 'text/html; charset=utf-8')
+            return self.send(200, login_page(), 'text/html; charset=utf-8')
+        if path == '/login/handoff':
+            token = (parse_qs(urlsplit(self.path).query).get('t') or [''])[-1]
+            if token and self.state.use_handoff(token):
+                return self.start_session()
+            return self.send(401, login_page(notice='<p>That sign-in link has expired or was already used.</p>'),
+                             'text/html; charset=utf-8', {'Referrer-Policy': 'no-referrer'})
         if path == '/mcp':
             return self.send(405, {'error': 'Use POST for MCP'}, headers={'Allow': 'POST'})
         if not self.authorized():
@@ -171,6 +201,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == '/login':
             return self.login(raw)
+        if path == '/login/handoff':
+            if not self.authorized():
+                return self.send(401, {'error': 'Authentication required'}, headers={'WWW-Authenticate': 'Bearer'})
+            return self.send(200, {'path': '/login/handoff?t=' + self.state.new_handoff(), 'expires_in': HANDOFF_SECONDS})
         if path == '/logout':
             if self.cookie():
                 self.state.end_session(self.cookie())
@@ -186,14 +220,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.state.verifier.check(key):
             with self.state.lock:
                 self.state.failures = 0
-            token = self.state.new_session()
-            return self.redirect('/experiences/index.html', {
-                'Set-Cookie': f'{COOKIE}={token}; Path=/; Max-Age={SESSION_HOURS * 3600}; HttpOnly; SameSite=Strict'})
+            return self.start_session()
         with self.state.lock:
             self.state.failures += 1
             delay = min(2 ** min(self.state.failures, 5) * 0.1, 3)
         time.sleep(delay)
-        return self.send(401, LOGIN.format(error='<p>That password is not right.</p>'), 'text/html; charset=utf-8')
+        return self.send(401, login_page(error='<p>That key is not right.</p>'), 'text/html; charset=utf-8')
+
+    def start_session(self):
+        # Lax, not Strict: the handoff arrives as a top-level navigation from outside the site (the CLI opens it).
+        token = self.state.new_session()
+        return self.redirect('/experiences/index.html', {
+            'Set-Cookie': f'{COOKIE}={token}; Path=/; Max-Age={SESSION_HOURS * 3600}; HttpOnly; SameSite=Lax',
+            'Referrer-Policy': 'no-referrer'})
 
     def static(self, path):
         parts = unquote(path).lstrip('/').split('/')

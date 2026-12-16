@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {createVerify,generateKeyPairSync} from 'node:crypto'
 import {signedCookies} from '../cloud/login/cookies.mjs'
+import {loginPage} from '../cloud/login/page.mjs'
 import {connectPage,gallerySessions} from '../cloud/render/gallery.mjs'
 
 test('login issues verifiable CloudFront signed cookies that are Secure and HttpOnly',()=>{
@@ -13,7 +14,7 @@ test('login issues verifiable CloudFront signed cookies that are Secure and Http
   assert.equal(JSON.parse(policy).Statement[0].Condition.DateLessThan['AWS:EpochTime'],Date.UTC(2026,0,1)/1000+12*3600)
   assert.ok(createVerify('RSA-SHA1').update(policy).verify(publicKey,unsafe(value('CloudFront-Signature'))))
   assert.equal(value('CloudFront-Key-Pair-Id'),'K123')
-  for (const cookie of cookies) assert.match(cookie,/Secure; HttpOnly; SameSite=Strict/)
+  for (const cookie of cookies) assert.match(cookie,/Secure; HttpOnly; SameSite=Lax/)
 })
 
 test('render rebuilds gallery sessions with the latest session row and deduplicated messages',()=>{
@@ -29,4 +30,11 @@ test('connect page escapes values and names the IAM proxy',()=>{
   const html = connectPage({query:'https://q/mcp?a=<b>',ingest:'https://i/mcp',region:'us-east-1'})
   assert.ok(!html.includes('<b>'))
   assert.match(html,/mcp-proxy-for-aws@latest https:\/\/q\/mcp\?a=&lt;b&gt; --service bedrock-agentcore/)
+})
+
+test('sign-in page points at aws open and shows a password form only when the stack has one',()=>{
+  assert.match(loginPage(),/context\.py aws open/)
+  assert.ok(!loginPage().includes('type="password"'))
+  assert.ok(loginPage({password:true}).includes('type="password"'))
+  assert.match(loginPage({expired:true}),/expired or was already used/)
 })

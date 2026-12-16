@@ -36,7 +36,8 @@ def main():
     if public_key:
         GalleryStack(app, f'{name}Gallery', prefix=prefix, storage=storage, service=service, env=env,
                      render_asset=stage_render(Path(app.outdir).parent / 'build/render'),
-                     access_key_secret=f'{prefix}/access-key', signing_key_secret=f'{prefix}/cloudfront-signing-key',
+                     access_key_secret=f'{prefix}/access-key' if app.node.try_get_context('passwordFallback') == 'on' else None,
+                     signing_key_secret=f'{prefix}/cloudfront-signing-key',
                      signing_public_key=public_key)
     email, amount = app.node.try_get_context('budgetEmail'), app.node.try_get_context('budgetUsd')
     if email and amount:

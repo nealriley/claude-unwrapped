@@ -5,15 +5,19 @@
   context.py backfill    Import existing Claude Code, Desktop Code and Cowork sessions (--dry-run to survey first)
   context.py import-export --export PATH   Add Desktop Chat history from an official Claude export
   context.py hook        Rolling capture: called by the plugin's hooks with the hook JSON on stdin
-  context.py open        Catch up, render, start the server and open the gallery
+  context.py open        Catch up, render, start the server and sign you in with a single-use link
   context.py rebuild --new-password   Rotate the key, end every session, re-index and restart
   context.py aws doctor | deploy --yes | push | connect | auto-push on   The same stack in your own AWS account
-  context.py status | key | connect | start | stop | serve
+  context.py aws open    Sign in to the AWS gallery with your AWS credentials (no password)
+  context.py connect --apply   Register the local MCP with Claude Code; the key is read from the store each time
+  context.py status | key | start | stop | serve
 """
 import argparse
 import getpass
 import json
 import os
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -216,6 +220,15 @@ def cmd_serve(args):
         server.server_close()
 
 
+def sign_in_link(workspace, config, url):
+    """Ask the running server for a single-use, 60-second sign-in link, authenticated with the stored key."""
+    key = secret_store.load(config, workspace)
+    request = urllib.request.Request(url + 'login/handoff', data=b'', method='POST',
+                                     headers={'Authorization': 'Bearer ' + key})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return url + json.loads(response.read())['path'].lstrip('/')
+
+
 def cmd_open(args):
     workspace = workspace_path(args)
     config = require_init(workspace)
@@ -223,8 +236,11 @@ def cmd_open(args):
     added = store.backfill(db, config)
     counts = render(workspace, db)
     url = cmd_start(args, quiet=True)
-    opened = False if args.no_browser else webbrowser.open(url)
-    emit({'status': 'ready', 'url': url, 'opened': opened, 'new_messages': added, **counts})
+    link = None if args.no_browser and not args.print_link else sign_in_link(workspace, config, url)
+    opened = False if args.no_browser else webbrowser.open(link)
+    # The link is a credential for 60 seconds: printed only when asked for.
+    emit({'status': 'ready', 'url': url, 'opened': opened, 'new_messages': added, **counts,
+          **({'sign_in_link': link, 'expires_in_seconds': 60} if args.print_link else {})})
 
 
 def cmd_rebuild(args):
@@ -245,8 +261,9 @@ def cmd_rebuild(args):
     emit({'status': 'rebuilt', 'url': url, 'new_messages': added, **counts,
           'key': None if (args.password_stdin or args.choose_password) else key,
           'aws_gallery_key_rotated': in_aws,
-          'note': 'Old browser sessions and MCP clients using the old key no longer work. Update CLAUDE_CONTEXT_KEY. '
-                  'Signed-in AWS gallery cookies stay valid until they expire (12 hours).'})
+          'note': 'Old local browser sessions end. MCP clients registered with connect --apply pick up the new key. '
+                  'The AWS gallery signs in through your AWS profile, so it is unaffected; '
+                  'to sign every browser out of it, run: context.py aws revoke-sessions --yes'})
 
 
 def cmd_status(args):
@@ -262,13 +279,34 @@ def cmd_key(args):
     print(secret_store.load(require_init(workspace), workspace))
 
 
+def mcp_entry(workspace, config):
+    """Claude Code runs headersHelper before connecting, so the key stays in the secret store, not in its config."""
+    helper = ' '.join(shlex.quote(part) for part in
+                      [sys.executable, str(Path(__file__).resolve()), 'mcp-headers', '--workspace', str(workspace)])
+    return {'type': 'http', 'url': f"http://127.0.0.1:{config.get('port', DEFAULT_PORT)}/mcp", 'headersHelper': helper}
+
+
+def cmd_mcp_headers(args):
+    workspace = workspace_path(args)
+    print(json.dumps({'Authorization': 'Bearer ' + secret_store.load(require_init(workspace), workspace)}))
+
+
 def cmd_connect(args):
     workspace = workspace_path(args)
     config = require_init(workspace)
-    url = f"http://127.0.0.1:{config.get('port', DEFAULT_PORT)}/mcp"
-    emit({'mcp_url': url,
-          'claude_code': f'claude mcp add --scope user --transport http claude-context {url} --header "Authorization: Bearer $CLAUDE_CONTEXT_KEY"',
-          'note': 'Set CLAUDE_CONTEXT_KEY from `context.py key` first. The server must be running (context.py start).'})
+    entry = mcp_entry(workspace, config)
+    command = ['claude', 'mcp', 'add-json', '--scope', 'user', args.name, json.dumps(entry)]
+    if args.apply:
+        if not shutil.which('claude'):
+            raise SystemExit('Claude Code is not on PATH. Add this server to your MCP client by hand: ' + json.dumps(entry))
+        subprocess.run(['claude', 'mcp', 'remove', '--scope', 'user', args.name], capture_output=True)
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise SystemExit('claude mcp add-json failed: ' + result.stderr.strip())
+    emit({'status': 'registered' if args.apply else 'not_applied', 'name': args.name, 'mcp_url': entry['url'],
+          'claude_code': ' '.join(shlex.quote(part) for part in command),
+          'note': 'The key is read from the secret store each time Claude Code connects; it is never written to its config. '
+                  'The server must be running (context.py start).' + ('' if args.apply else ' Run with --apply to register it.')})
 
 
 def cmd_aws(args):
@@ -289,8 +327,9 @@ def cmd_aws(args):
             raise SystemExit('Deploying creates billable AWS resources (S3, Lambda, AgentCore Gateway, Athena, CloudFront, '
                              'Secrets Manager). Re-run with --yes to confirm.')
         budget = {'email': args.budget_email, 'usd': args.budget_usd} if args.budget_email and args.budget_usd else None
+        fallback = {'on': True, 'off': False}.get(args.password_fallback)
         state = cloud.deploy(workspace, config, profile, region, args.stack_name or state.get('prefix') or 'claude-context',
-                             with_gallery=not args.no_gallery, budget=budget)
+                             with_gallery=not args.no_gallery, budget=budget, password_fallback=fallback)
         emit({'status': 'deployed', **cloud.connect_instructions(state)})
     elif args.action == 'push':
         db = open_db(workspace)
@@ -305,6 +344,27 @@ def cmd_aws(args):
         if not state.get('query_mcp_url'):
             raise SystemExit('No AWS stack yet. Run: context.py aws deploy --profile NAME --yes')
         emit(cloud.connect_instructions(state))
+    elif args.action == 'open':
+        if not state.get('gallery_url'):
+            raise SystemExit('No AWS gallery yet. Run: context.py aws deploy --profile NAME --yes')
+        link = cloud.sign_in_link(workspace)
+        if args.qr:
+            code = cloud.qr(link)
+            if code is None:
+                raise SystemExit('Install qrencode for --qr (brew install qrencode), or use --print-link.')
+            print(code, file=sys.stderr)
+            print('Scan within 60 seconds. The code works once.', file=sys.stderr)
+            return emit({'status': 'qr_shown', 'expires_in_seconds': cloud.HANDOFF_SECONDS})
+        opened = False if args.print_link else webbrowser.open(link)
+        # The link is a credential for 60 seconds: printed only when asked for.
+        emit({'status': 'opened' if opened else 'link', 'gallery': state['gallery_url'],
+              **({'sign_in_link': link, 'expires_in_seconds': cloud.HANDOFF_SECONDS} if args.print_link or not opened else {})})
+    elif args.action == 'revoke-sessions':
+        if not args.yes:
+            raise SystemExit('This signs every browser out of the AWS gallery and redeploys it with a new signing key. '
+                             'Re-run with --yes to confirm.')
+        state = cloud.revoke_sessions(workspace, config)
+        emit({'status': 'revoked', 'gallery': state.get('gallery_url'), 'note': 'Sign in again with: context.py aws open'})
     elif args.action == 'auto-push':
         state['auto_push'] = args.value == 'on'
         cloud.save_state(workspace, state)
@@ -346,14 +406,19 @@ def main():
     add('start', cmd_start)
     add('stop', cmd_stop)
     add('serve', cmd_serve).add_argument('--port', type=int)
-    add('open', cmd_open).add_argument('--no-browser', action='store_true')
+    opener = add('open', cmd_open)
+    opener.add_argument('--no-browser', action='store_true')
+    opener.add_argument('--print-link', action='store_true', help='Print the single-use sign-in link (a credential for 60 s)')
     rebuild = add('rebuild', cmd_rebuild, password)
     rebuild.add_argument('--new-password', action='store_true')
     add('status', cmd_status)
     add('key', cmd_key)
-    add('connect', cmd_connect)
+    connect = add('connect', cmd_connect)
+    connect.add_argument('--apply', action='store_true')
+    connect.add_argument('--name', default='claude-context')
+    add('mcp-headers', cmd_mcp_headers)
     cloud = add('aws', cmd_aws)
-    cloud.add_argument('action', choices=['doctor', 'deploy', 'push', 'render', 'connect', 'auto-push'])
+    cloud.add_argument('action', choices=['doctor', 'deploy', 'push', 'render', 'connect', 'open', 'revoke-sessions', 'auto-push'])
     cloud.add_argument('value', nargs='?', choices=['on', 'off'])
     cloud.add_argument('--profile')
     cloud.add_argument('--region')
@@ -363,6 +428,9 @@ def main():
     cloud.add_argument('--no-render', action='store_true')
     cloud.add_argument('--budget-email')
     cloud.add_argument('--budget-usd', type=float)
+    cloud.add_argument('--password-fallback', choices=['on', 'off'], help='Also allow the local key as a gallery password')
+    cloud.add_argument('--qr', action='store_true')
+    cloud.add_argument('--print-link', action='store_true', help='Print the single-use sign-in link (a credential for 60 s)')
     args = parser.parse_args()
     args.handler(args)
 

@@ -216,13 +216,30 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(response.status, 303)
         cookie = response.getheader('Set-Cookie')
         self.assertIn('HttpOnly', cookie)
-        self.assertIn('SameSite=Strict', cookie)
+        self.assertIn('SameSite=Lax', cookie)
         jar = {'Cookie': cookie.split(';')[0]}
         response, data = self.request('GET', '/experiences/index.html', headers=jar)
         self.assertEqual((response.status, data), (200, b'<h1>gallery</h1>'))
         self.assertEqual(self.request('GET', '/api/projects', headers=jar)[0].status, 200)
         self.request('POST', '/logout', headers=jar)
         self.assertEqual(self.request('GET', '/experiences/index.html', headers=jar)[0].status, 303)
+
+    def test_sign_in_link_needs_the_key_works_once_and_expires(self):
+        self.assertEqual(self.request('POST', '/login/handoff')[0].status, 401)
+        response, data = self.request('POST', '/login/handoff', headers={'Authorization': f'Bearer {self.KEY}'})
+        link = json.loads(data)['path']
+        self.assertTrue(link.startswith('/login/handoff?t='))
+        response, _ = self.request('GET', link)
+        self.assertEqual((response.status, response.getheader('Referrer-Policy')), (303, 'no-referrer'))
+        jar = {'Cookie': response.getheader('Set-Cookie').split(';')[0]}
+        self.assertEqual(self.request('GET', '/experiences/index.html', headers=jar)[0].status, 200)
+        self.assertEqual(self.request('GET', link)[0].status, 401)  # single use
+        self.assertEqual(self.request('GET', '/login/handoff?t=made-up')[0].status, 401)
+        _, data = self.request('POST', '/login/handoff', headers={'Authorization': f'Bearer {self.KEY}'})
+        stale = json.loads(data)['path']
+        with self.server.state.lock:
+            self.server.state.handoffs = {k: 0 for k in self.server.state.handoffs}
+        self.assertEqual(self.request('GET', stale)[0].status, 401)
 
     def test_static_files_stay_inside_the_allowed_folders(self):
         auth = {'Authorization': f'Bearer {self.KEY}'}

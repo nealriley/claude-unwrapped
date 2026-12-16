@@ -7,7 +7,9 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 import shutil
+import time
 import subprocess
 import tempfile
 import urllib.error
@@ -186,21 +188,28 @@ def put_secret(name, value, profile, region, workspace, description):
         Path(handle.name).unlink()
 
 
-def deploy(workspace, config, profile, region, prefix, with_gallery=True, budget=None):
+def new_signing_key(workspace, state, prefix, profile, region):
+    """A fresh CloudFront key pair. The private half goes straight to Secrets Manager; only the public half stays here."""
+    with tempfile.TemporaryDirectory(dir=workspace) as folder:
+        private = Path(folder) / 'signing.pem'
+        subprocess.run(['openssl', 'genrsa', '-out', str(private), '2048'], check=True, capture_output=True)
+        public = subprocess.run(['openssl', 'rsa', '-in', str(private), '-pubout'], check=True, capture_output=True, text=True).stdout
+        put_secret(f'{prefix}/cloudfront-signing-key', private.read_text(), profile, region, workspace,
+                   'Claude Context CloudFront cookie signing key')
+    state['signing_public_key'] = public
+    save_state(workspace, state)  # a failed deploy must not mint a new key pair on retry
+
+
+def deploy(workspace, config, profile, region, prefix, with_gallery=True, budget=None, password_fallback=None):
     state = load_state(workspace)
-    key = context_secret.load(config, workspace)
-    put_secret(f'{prefix}/access-key', key, profile, region, workspace, 'Claude Context gallery key')
-    context = ['-c', f'stackName={prefix}', '-c', f'region={region}']
+    fallback = state.get('password_fallback', False) if password_fallback is None else password_fallback
+    if fallback:
+        put_secret(f'{prefix}/access-key', context_secret.load(config, workspace), profile, region, workspace,
+                   'Claude Context gallery password (fallback sign-in)')
+    context = ['-c', f'stackName={prefix}', '-c', f'region={region}', '-c', f"passwordFallback={'on' if fallback else 'off'}"]
     if with_gallery:
         if not state.get('signing_public_key'):
-            with tempfile.TemporaryDirectory(dir=workspace) as folder:
-                private = Path(folder) / 'signing.pem'
-                subprocess.run(['openssl', 'genrsa', '-out', str(private), '2048'], check=True, capture_output=True)
-                public = subprocess.run(['openssl', 'rsa', '-in', str(private), '-pubout'], check=True, capture_output=True, text=True).stdout
-                put_secret(f'{prefix}/cloudfront-signing-key', private.read_text(), profile, region, workspace,
-                           'Claude Context CloudFront cookie signing key')
-            state['signing_public_key'] = public
-            save_state(workspace, state)  # a failed deploy must not mint a new key pair on retry
+            new_signing_key(workspace, state, prefix, profile, region)
         # The CDK CLI truncates -c values at the first newline, so the PEM travels as a file path.
         key_file = Path(workspace) / 'cloudfront-signing.pub'
         key_file.write_text(state['signing_public_key'])
@@ -218,18 +227,54 @@ def deploy(workspace, config, profile, region, prefix, with_gallery=True, budget
     for stack_outputs in json.loads(outputs.read_text()).values():
         values.update(stack_outputs)
     state.update({'profile': profile, 'region': region, 'prefix': prefix, 'deployed_at': store.now(),
+                  'password_fallback': fallback,
                   'ingest_mcp_url': values.get('IngestMcpUrl'), 'query_mcp_url': values.get('QueryMcpUrl'),
-                  'gallery_url': values.get('GalleryUrl'), 'render_function': values.get('RenderFunction')})
+                  'gallery_url': values.get('GalleryUrl'), 'render_function': values.get('RenderFunction'),
+                  'handoff_table': values.get('HandoffTable')})
     save_state(workspace, state)
     return state
 
 
 def rotate_access_key(workspace, key):
     state = load_state(workspace)
-    if state.get('prefix'):
+    if state.get('prefix') and state.get('password_fallback'):
         put_secret(f"{state['prefix']}/access-key", key, state.get('profile'), state['region'], workspace, 'Claude Context gallery key')
         return True
     return False
+
+
+# --- Gallery sign-in -----------------------------------------------------------------------------------------------
+
+HANDOFF_SECONDS = 60
+
+
+def sign_in_link(workspace):
+    """A single-use gallery link, valid for 60 seconds. Creating one is an IAM-authorised write to the handoff table,
+    so whoever can run this with the stack's profile can sign in, and nobody else can."""
+    state = load_state(workspace)
+    if not state.get('handoff_table'):
+        raise AwsError('This stack has no sign-in table yet. Redeploy it: context.py aws deploy --yes')
+    token = secrets.token_urlsafe(32)
+    item = {'id': {'S': hashlib.sha256(token.encode()).hexdigest()}, 'expires': {'N': str(int(time.time()) + HANDOFF_SECONDS)}}
+    aws(['dynamodb', 'put-item', '--table-name', state['handoff_table'], '--item', json.dumps(item),
+         '--condition-expression', 'attribute_not_exists(id)'], state.get('profile'), state['region'])
+    return state['gallery_url'] + 'login/handoff?t=' + token
+
+
+def qr(text):
+    """Render a QR code in the terminal with qrencode, if it is installed."""
+    if not shutil.which('qrencode'):
+        return None
+    return subprocess.run(['qrencode', '-t', 'ansiutf8', '-m', '1', text], capture_output=True, text=True, check=True).stdout
+
+
+def revoke_sessions(workspace, config):
+    """Sign out every browser: a new CloudFront key pair invalidates every cookie signed with the old one."""
+    state = load_state(workspace)
+    if not state.get('signing_public_key'):
+        raise AwsError('No AWS gallery to revoke')
+    new_signing_key(workspace, state, state['prefix'], state.get('profile'), state['region'])
+    return deploy(workspace, config, state.get('profile'), state['region'], state['prefix'])
 
 
 # --- Push ---------------------------------------------------------------------------------------------------------
@@ -308,7 +353,8 @@ def connect_instructions(state):
                          '--profile', profile]
     return {
         'gallery': state.get('gallery_url'),
-        'gallery_sign_in': 'Use the same password as the local gallery (context.py key).',
+        'gallery_sign_in': 'Run `context.py aws open` (add --qr for a phone). It uses your AWS profile; there is no password'
+                           + (' (a password fallback is also on)' if state.get('password_fallback') else '') + '.',
         'connect_page': (state.get('gallery_url') or '') + 'connect.html' if state.get('gallery_url') else None,
         'claude_code_query': 'claude mcp add --scope user claude-context -- ' + ' '.join(proxy(state['query_mcp_url'])),
         'claude_code_ingest': 'claude mcp add --scope user claude-context-ingest -- ' + ' '.join(proxy(state['ingest_mcp_url'])),

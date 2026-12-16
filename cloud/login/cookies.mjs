@@ -8,7 +8,7 @@ export function signedCookies(privateKey,keyPairId,now=Date.now()) {
   const expires = Math.floor(now/1000)+HOURS*3600
   const policy = JSON.stringify({Statement:[{Resource:'https://*',Condition:{DateLessThan:{'AWS:EpochTime':expires}}}]})
   const signature = createSign('RSA-SHA1').update(policy).sign(privateKey)
-  const attributes = `Path=/; Max-Age=${HOURS*3600}; Secure; HttpOnly; SameSite=Strict`
+  const attributes = `Path=/; Max-Age=${HOURS*3600}; Secure; HttpOnly; SameSite=Lax`
   return [
     `CloudFront-Policy=${safe(Buffer.from(policy))}; ${attributes}`,
     `CloudFront-Signature=${safe(signature)}; ${attributes}`,
