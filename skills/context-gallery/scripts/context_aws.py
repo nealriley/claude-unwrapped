@@ -354,6 +354,53 @@ def render_now(workspace):
     return result
 
 
+STACK_ORDER = ('Public', 'Budget', 'Gallery', 'Service', 'Storage')  # dependents first
+
+
+def _empty_bucket(bucket, profile, region):
+    """Delete every object version and delete marker, so a versioned bucket can be removed."""
+    while True:
+        page = aws(['s3api', 'list-object-versions', '--bucket', bucket, '--max-items', '1000'], profile, region, check=False)
+        if not isinstance(page, dict):
+            return
+        doomed = [{'Key': v['Key'], 'VersionId': v['VersionId']} for v in page.get('Versions', []) + page.get('DeleteMarkers', [])]
+        if not doomed:
+            return
+        aws(['s3api', 'delete-objects', '--bucket', bucket, '--delete', json.dumps({'Objects': doomed, 'Quiet': True})], profile, region)
+
+
+def destroy(workspace, delete_data=False):
+    state = load_state(workspace)
+    if not state.get('prefix'):
+        raise AwsError('No AWS stack recorded in this workspace')
+    profile, region, prefix = state.get('profile'), state['region'], state['prefix']
+    name = ''.join(part.title() for part in prefix.split('-'))
+    data_bucket = None
+    removed = []
+    for suffix in STACK_ORDER:
+        stack = name + suffix
+        found = aws(['cloudformation', 'describe-stacks', '--stack-name', stack], profile, region, check=False)
+        if not isinstance(found, dict):
+            continue
+        outputs = {o['OutputKey']: o['OutputValue'] for o in found['Stacks'][0].get('Outputs', [])}
+        data_bucket = outputs.get('DataBucket', data_bucket)
+        aws(['cloudformation', 'delete-stack', '--stack-name', stack], profile, region)
+        aws(['cloudformation', 'wait', 'stack-delete-complete', '--stack-name', stack], profile, region)
+        removed.append(stack)
+    for secret in ('access-key', 'cloudfront-signing-key'):
+        aws(['secretsmanager', 'delete-secret', '--secret-id', f'{prefix}/{secret}', '--recovery-window-in-days', '7'],
+            profile, region, check=False)
+    if delete_data and data_bucket:
+        _empty_bucket(data_bucket, profile, region)
+        aws(['s3api', 'delete-bucket', '--bucket', data_bucket], profile, region)
+    kept = {k: state[k] for k in ('profile', 'region') if k in state}
+    save_state(workspace, kept)
+    return {'status': 'destroyed', 'stacks': removed, 'data_bucket': None if delete_data else data_bucket,
+            'note': 'Secrets are scheduled for deletion in 7 days. ' +
+                    ('The data bucket and its contents were deleted.' if delete_data else
+                     'The data bucket was kept; a later deploy with the same stack name will not reuse it automatically.')}
+
+
 def connect_instructions(state):
     profile = state.get('profile') or 'default'
     proxy = lambda url: ['uvx', 'mcp-proxy-for-aws@latest', url, '--service', 'bedrock-agentcore', '--region', state['region'],

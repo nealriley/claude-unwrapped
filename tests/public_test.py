@@ -98,5 +98,32 @@ class PublishTest(unittest.TestCase):
         self.assertNotIn('<i>', page)
 
 
+class DestroyTest(unittest.TestCase):
+    def test_destroy_removes_dependents_first_and_keeps_data_unless_asked(self):
+        root = Path(tempfile.mkdtemp(prefix='destroy '))
+        self.addCleanup(shutil.rmtree, root)
+        calls = []
+
+        def fake(args, profile=None, region=None, stdin=None, check=True):
+            calls.append(args[:2] + [a for a in args if a.startswith('ClaudeContext')])
+            if args[1] == 'describe-stacks':
+                if args[-1] == 'ClaudeContextBudget':
+                    return 'missing'
+                outputs = [{'OutputKey': 'DataBucket', 'OutputValue': 'data-bucket'}] if args[-1].endswith('Storage') else []
+                return {'Stacks': [{'Outputs': outputs}]}
+            return {}
+
+        for delete_data in (False, True):
+            calls.clear()
+            context_aws.save_state(root, {'prefix': 'claude-context', 'region': 'us-east-1', 'profile': 'p', 'gallery_url': 'x'})
+            with mock.patch.object(context_aws, 'aws', side_effect=fake):
+                result = context_aws.destroy(root, delete_data=delete_data)
+            deleted = [c[2] for c in calls if c[1] == 'delete-stack']
+            self.assertEqual(deleted, ['ClaudeContextPublic', 'ClaudeContextGallery', 'ClaudeContextService', 'ClaudeContextStorage'])
+            self.assertEqual(any(c[1] == 'delete-bucket' for c in calls), delete_data)
+            self.assertEqual(result['data_bucket'], None if delete_data else 'data-bucket')
+            self.assertEqual(context_aws.load_state(root), {'profile': 'p', 'region': 'us-east-1'})
+
+
 if __name__ == '__main__':
     unittest.main()

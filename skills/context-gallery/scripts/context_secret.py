@@ -29,6 +29,8 @@ def validate(key):
 
 
 def default_backend():
+    if os.environ.get('CLAUDE_CONTEXT_SECRET_BACKEND') in ('keychain', 'aws', 'file'):
+        return os.environ['CLAUDE_CONTEXT_SECRET_BACKEND']
     return 'keychain' if sys.platform == 'darwin' and shutil.which('security') else 'file'
 
 

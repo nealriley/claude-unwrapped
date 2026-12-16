@@ -312,5 +312,39 @@ class CliTest(unittest.TestCase):
             cli('stop')
 
 
+class SetupTest(unittest.TestCase):
+    def test_first_run_from_scratch_needs_consent_then_opens_without_a_password(self):
+        root = Path(tempfile.mkdtemp(prefix='context setup '))
+        self.addCleanup(shutil.rmtree, root)
+        env = {**os.environ, 'HOME': str(root / 'home'), 'PYTHONDONTWRITEBYTECODE': '1', 'CLAUDE_CONTEXT_SECRET_BACKEND': 'file',
+               'BROWSER': 'true', 'PATH': os.environ['PATH']}
+        workspace = root / 'workspace'
+        cli = lambda *args, check=True: subprocess.run([sys.executable, str(SCRIPTS / 'context.py'), *args, '--workspace', str(workspace)],
+                                                       capture_output=True, text=True, env=env, check=check)
+        code_transcript(root / 'home/.claude/projects/-work-alpha')
+        survey = json.loads(cli('setup', '--survey').stdout)
+        self.assertEqual(survey['would_read']['code']['transcripts'], 1)
+        self.assertFalse(workspace.joinpath('context.db').exists())  # a survey reads nothing and stores nothing
+        refused = cli('setup', '--local', check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('--consent', refused.stdout + refused.stderr)
+        cli('setup', '--consent')
+        try:
+            report = json.loads(cli('setup', '--local').stdout.split('\n}\n', 1)[1])
+            done = {step['step']: step['done'] for step in report['steps']}
+            self.assertTrue(done['consent'] and done['local'])
+            self.assertFalse(done['aws'])
+            self.assertEqual(report['next']['step'], 'capture')
+            self.assertNotIn('key', cli('status').stdout.lower().replace('secret_backend', ''))
+            archive = Path(json.loads(cli('export', '--output', str(root / 'out.zip')).stdout)['archive'])
+            self.assertEqual(oct(archive.stat().st_mode & 0o777), '0o600')
+            import zipfile
+            with zipfile.ZipFile(archive) as bundle:
+                self.assertEqual(sorted(bundle.namelist()), ['context.db', 'context.json', 'setup.json'])
+                self.assertNotIn(b'.access-key', bundle.read('context.json'))
+        finally:
+            cli('stop')
+
+
 if __name__ == '__main__':
     unittest.main()

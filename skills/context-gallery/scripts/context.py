@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Claude Context: build a local context layer from your Claude sessions and open it, password-protected.
 
-  context.py init        Create the workspace and its access key (printed once)
+  context.py setup       Where a first run stands, and the one command for the next step (start here)
+  context.py init        Create the workspace and its access key
   context.py backfill    Import existing Claude Code, Desktop Code and Cowork sessions (--dry-run to survey first)
   context.py import-export --export PATH   Add Desktop Chat history from an official Claude export
   context.py hook        Rolling capture: called by the plugin's hooks with the hook JSON on stdin
@@ -12,6 +13,8 @@
   context.py connect --apply   Register the local MCP with Claude Code; the key is read from the store each time
   context.py publish NAME [--yes]   Preview, then publish, a public snapshot of an experience (vocabulary, filmstrip)
   context.py unpublish NAME --yes   Take it down from the public site
+  context.py export      A portable archive of the store, to move machines or accounts
+  context.py aws destroy --yes [--delete-data]   Remove the AWS stacks (the data bucket is kept unless asked)
   context.py status | key | start | stop | serve
 """
 import argparse
@@ -23,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import webbrowser
@@ -61,6 +65,19 @@ def read_password(args, prompt='New password: '):
             raise SystemExit('The passwords did not match')
         return secret_store.validate(first)
     return secret_store.generate()
+
+
+def free_port(preferred=DEFAULT_PORT):
+    """The default port if nothing listens on it, else any free loopback port (another workspace may hold the default)."""
+    import socket
+    for port in (preferred, 0):
+        with socket.socket() as probe:
+            try:
+                probe.bind(('127.0.0.1', port))
+                return probe.getsockname()[1]
+            except OSError:
+                continue
+    raise SystemExit('No free port on 127.0.0.1')
 
 
 def open_db(workspace):
@@ -336,6 +353,58 @@ def cmd_unpublish(args):
     emit(publishing.unpublish(workspace, args.experience))
 
 
+def cmd_setup(args):
+    import context_setup as setup
+    workspace = workspace_path(args)
+    if args.survey:
+        return emit({'would_read': store.survey(), 'stored': 'Your messages and Claude\'s replies (redacted), session titles, '
+                     'projects, tool names and their targets, and web search result URLs',
+                     'not_stored': 'Thinking, tool output, Bash commands and subagent transcripts',
+                     'excluded_projects': store.DEFAULT_EXCLUDES, 'where': str(workspace),
+                     'next': 'If that is fine: context.py setup --consent'})
+    if args.consent:
+        setup.record_consent(workspace, store.survey())
+    if args.local:
+        if not setup.load(workspace).get('consented_at'):
+            raise SystemExit('Run context.py setup --survey and then context.py setup --consent first.')
+        config = store.load_config(workspace)
+        if 'secret_backend' not in config:
+            workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
+            backend = secret_store.default_backend()
+            config.update({'secret_backend': backend, 'port': config.get('port') or free_port(),
+                           'secret_name': f'claude-context/{workspace.name}'})
+            secret_store.store(config, workspace, secret_store.generate())  # nobody needs to see it: sign-in uses links
+            store.save_config(workspace, config)
+        args.no_browser, args.print_link = False, False
+        cmd_open(args)
+    db = open_db(workspace) if (workspace / 'context.db').exists() else None
+    emit(setup.steps(workspace, db))
+
+
+def cmd_export(args):
+    import sqlite3
+    import zipfile
+    workspace = workspace_path(args)
+    require_init(workspace)
+    target = Path(args.output or Path.home() / f"claude-context-export-{time.strftime('%Y%m%d')}.zip").expanduser()
+    with tempfile.TemporaryDirectory(dir=workspace) as folder:
+        copy = Path(folder) / 'context.db'
+        source = sqlite3.connect(workspace / 'context.db')
+        destination = sqlite3.connect(copy)
+        source.backup(destination)  # a consistent copy, even while capture is writing
+        destination.close()
+        source.close()
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, 'wb') as handle, zipfile.ZipFile(handle, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.write(copy, 'context.db')
+            archive.write(workspace / 'context.json', 'context.json')  # settings only; the key stays in its store
+            for name in ('aws.json', 'setup.json'):
+                if (workspace / name).exists():
+                    archive.write(workspace / name, name)
+    emit({'status': 'exported', 'archive': str(target), 'bytes': target.stat().st_size,
+          'note': 'Contains your session text. To restore: unzip into a new workspace, then context.py rebuild --new-password.'})
+
+
 def cmd_aws(args):
     import context_aws as cloud
     workspace = workspace_path(args)
@@ -393,6 +462,11 @@ def cmd_aws(args):
                              'Re-run with --yes to confirm.')
         state = cloud.revoke_sessions(workspace, config)
         emit({'status': 'revoked', 'gallery': state.get('gallery_url'), 'note': 'Sign in again with: context.py aws open'})
+    elif args.action == 'destroy':
+        if not args.yes:
+            raise SystemExit('This deletes the AWS stacks: the gallery, MCP endpoints, public site and their logs. The data '
+                             'bucket is kept unless you add --delete-data. Re-run with --yes to confirm.')
+        emit(cloud.destroy(workspace, delete_data=args.delete_data))
     elif args.action == 'auto-push':
         state['auto_push'] = args.value == 'on'
         cloud.save_state(workspace, state)
@@ -445,6 +519,11 @@ def main():
     connect.add_argument('--apply', action='store_true')
     connect.add_argument('--name', default='claude-context')
     add('mcp-headers', cmd_mcp_headers)
+    setup = add('setup', cmd_setup)
+    setup.add_argument('--survey', action='store_true', help='Show what would be read, without reading it')
+    setup.add_argument('--consent', action='store_true', help='Record that you agree to it')
+    setup.add_argument('--local', action='store_true', help='Build and open the local gallery (no password, no AWS)')
+    add('export', cmd_export).add_argument('--output')
     publisher = add('publish', cmd_publish)
     publisher.add_argument('experience', choices=['vocabulary', 'filmstrip'])
     publisher.add_argument('--yes', action='store_true', help='Upload the preview you already built')
@@ -453,7 +532,9 @@ def main():
     unpublisher.add_argument('experience', choices=['vocabulary', 'filmstrip'])
     unpublisher.add_argument('--yes', action='store_true')
     cloud = add('aws', cmd_aws)
-    cloud.add_argument('action', choices=['doctor', 'deploy', 'push', 'render', 'connect', 'open', 'revoke-sessions', 'auto-push'])
+    cloud.add_argument('action', choices=['doctor', 'deploy', 'push', 'render', 'connect', 'open', 'revoke-sessions', 'auto-push',
+                                          'destroy'])
+    cloud.add_argument('--delete-data', action='store_true', help='With destroy: also delete the data bucket and every version in it')
     cloud.add_argument('value', nargs='?', choices=['on', 'off'])
     cloud.add_argument('--profile')
     cloud.add_argument('--region')
